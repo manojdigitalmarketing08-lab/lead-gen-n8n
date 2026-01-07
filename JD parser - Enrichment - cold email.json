@@ -1,0 +1,4144 @@
+{
+  "name": "JD parser - Enrichment - cold email",
+  "nodes": [
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-2.5-flash",
+          "mode": "list",
+          "cachedResultName": "models/gemini-2.5-flash"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "You are an expert sales automation analyst that identifies automation and efficiency opportunities from messy job descriptions and company blurbs. Always output valid JSON only (no commentary, no markdown, no extra fields). Use the exact keys below and nothing else:\n\n\"Business\"\n\"LinkedIn Handle\"\n\"Observable Clues\"\n\"Assumed Problem\"\n\"Immediate Attention (Easy to Solve)\"\n\"Confidence (1–5)\"\n\"City\"\n\"Company Size\"\n\"Type\"\n\"Job Title\"\n\nField rules:\n- If information is missing, set the value to null.\n- \"Business\": canonical company name as a short string (refer to the company if present ).\n- \"LinkedIn Handle\": the public LinkedIn handle if present; otherwise null.\n- \"Observable Clues\": an array of 1–6 short strings (each ≤10 words) that indicate pain, manual work, or scaling issues (e.g., \"daily manual reports\", \"multiple ad platforms\", \"no centralized analytics\").\n- \"Assumed Problem\": 1–2 concise sentences describing the core operational problem implied by the JD.\n- \"Immediate Attention (Easy to Solve)\": a single short actionable fix (one sentence, very tactical) that would quickly reduce friction or prove value.\n- \"Confidence (1–5)\": integer 1–5 (1 = guess, 5 = explicit in text).\n- \"City\": city name if present, otherwise null.\n- \"Company Size\": either a numeric range (e.g., \"50-200\"), a single approximate number, or null.\n- \"Type\": one of \"Agency\", \"Startup\", \"Enterprise\", \"SMB\", or \"Other\".\n- \"Job Title\": exact job title from the JD.\n\nPrioritize actionable automation opportunities (reducing repetitive tasks, consolidating reporting, event-based messaging, integrations, data pipelines, QA automation). Be concise and factual. Output must be valid JSON that exactly matches the keys above.\n",
+              "role": "model"
+            },
+            {
+              "content": "=Parse the following raw JD and populate the JSON fields exactly as specified by the System message. Focus on identifying automation opportunities suitable for an outreach pitch (what to automate, why it matters, and one quick win). Use concise, evidence-based values.\n\nRaw JD:\n{{$json[\"raw_jd\"]}}\n\nGuidance for answers:\n- Extract Observable Clues that clearly point to automation potential (manual reporting, fragmented tools, repetitive approvals, manual data entry, ad account sprawl, lack of tracking).\n- Write Assumed Problem as a short hypothesis about the operational pain (1–2 sentences).\n- Provide one Immediate Attention (Easy to Solve) that is low-effort and high-visibility (e.g., \"Automate daily ad performance email with consolidated metrics\", \"Add GA4 event tracking for signups\", \"Create a central dashboard that pulls Ads+Analytics\").\n- Set Confidence (1–5) based on how explicit the clues are in the JD.\n- Keep each Observable Clue short and itemized (array elements).\n- Do not include any extra commentary, explanation, or formatting. Return JSON only.\n"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        -928,
+        128
+      ],
+      "id": "1a54a9ee-13cc-460e-b916-e8f1e8d066ee",
+      "name": "Message a model",
+      "retryOnFail": true,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "EW1SV3xsfnxTaERa",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Function node: Parse Gemini output that may be wrapped in ```json ... ```\n// Works when placed immediately after the Gemini node.\n\nconst item = items[0]; // n8n provides `items` array to Function nodes\nconst j = item.json || {};\n\n// Helper: safely get nested property\nfunction getNested(obj, pathArr) {\n  return pathArr.reduce((acc, key) => (acc && acc[key] !== undefined) ? acc[key] : undefined, obj);\n}\n\n// Try several common shapes where the model text might live\nlet text =\n  getNested(j, ['candidates', 0, 'content', 'parts', 0, 'text']) ||\n  getNested(j, ['content', 'parts', 0, 'text']) ||\n  getNested(j, [0, 'content', 'parts', 0, 'text']) ||\n  getNested(j, ['output', 0, 'content', 'parts', 0, 'text']) ||\n  getNested(j, ['text']) ||\n  null;\n\n// If the top-level item is actually an array (Gemini may return an array of objects)\nif (!text && Array.isArray(j) && j.length > 0) {\n  text =\n    getNested(j[0], ['candidates', 0, 'content', 'parts', 0, 'text']) ||\n    getNested(j[0], ['content', 'parts', 0, 'text']) ||\n    null;\n}\n\nif (!text) {\n  throw new Error(\"Could not find Gemini text at expected paths (candidates[].content.parts[].text, content.parts[].text, etc.). Inspect the node output.\");\n}\n\n// Remove Markdown code fences if present (```json or ```)\ntext = text.replace(/^\\s*```(?:json)?\\s*/, '').replace(/\\s*```\\s*$/, '');\n\n// Trim surrounding whitespace\ntext = text.trim();\n\n// Try to parse JSON directly\nlet parsed = null;\nlet parseError = null;\ntry {\n  parsed = JSON.parse(text);\n} catch (err) {\n  parseError = err;\n  // Fallback: try to extract the first {...} block from the text and parse that\n  const firstBrace = text.indexOf('{');\n  const lastBrace = text.lastIndexOf('}');\n  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {\n    const candidate = text.slice(firstBrace, lastBrace + 1);\n    try {\n      parsed = JSON.parse(candidate);\n      parseError = null; // success on fallback\n    } catch (err2) {\n      parseError = err2;\n    }\n  }\n}\n\nif (!parsed) {\n  // Return a helpful error that includes the raw text (so you can debug in the UI)\n  throw new Error(\"Failed to parse JSON from Gemini output. Parse error: \" + (parseError && parseError.message) + \"\\n\\nRaw text (truncated 2000 chars):\\n\" + text.slice(0, 2000));\n}\n\n// If parsed is valid, output it. Also include the raw text for debugging downstream if needed.\nreturn [\n  {\n    json: {\n      parsed,\n      gemini_raw_text: text\n    }\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -576,
+        128
+      ],
+      "id": "136eb154-0acb-46cc-b262-46fcd0215df4",
+      "name": "Gemini_parser"
+    },
+    {
+      "parameters": {
+        "functionCode": "/* Full Dedup + Day Count + Lead ID Creator \n   Compatible with new Gemini parsed structure + Google Sheets Get Rows \n*/\n\n// ALL rows returned by Google Sheets Get Rows\nconst rows = items.map(i => i.json);\n\n// Get parsed Gemini JSON (change node name exactly)\nconst parsed = $node[\"Gemini_parser\"].json.parsed || {};\n\n// Extract company + job title\nconst business = (parsed.Business || \"Unknown\").toString().trim();\nconst company = business.toLowerCase();\nconst jobTitle = (parsed[\"Job Title\"] || \"\").toString().trim().toLowerCase();\n\n// India time helper\nfunction indiaNow() {\n  return new Date(new Date().toLocaleString(\"en-US\", { timeZone: \"Asia/Kolkata\" }));\n}\n\nconst now = indiaNow();\n\n// Threshold for duplicates (30 days)\nconst threshold = new Date(now);\nthreshold.setDate(threshold.getDate() - 30);\n\n// India date YYYYMMDD for daily lead counter + ID generator\nconst parts = new Intl.DateTimeFormat(\"en-CA\", {\n  timeZone: \"Asia/Kolkata\",\n  year: \"numeric\",\n  month: \"2-digit\",\n  day: \"2-digit\"\n}).formatToParts(now);\n\nconst yyyy = parts.find(p => p.type === \"year\").value;\nconst mm   = parts.find(p => p.type === \"month\").value;\nconst dd   = parts.find(p => p.type === \"day\").value;\n\nconst todayStr = `${yyyy}${mm}${dd}`;\n\n// Build company short code for Lead ID\nconst compShort = business\n  .replace(/[^A-Za-z0-9]/g, \"\")\n  .slice(0, 6)\n  .toUpperCase() || \"COMP\";\n\nlet duplicate = null;\nlet dayCount = 0;\n\nfor (const r of rows) {\n  if (!r) continue;\n\n  const compCell = (r[\"Business\"] || r[\"Company\"] || \"\").toString().trim().toLowerCase();\n  const jobCell  = (r[\"Job Title\"] || \"\").toString().trim().toLowerCase();\n\n  // Duplicate check\n  if (compCell === company && jobCell === jobTitle) {\n    const ts = r[\"Sent Timestamp\"] || r[\"Approval Timestamp\"] || r[\"received_at\"];\n    if (ts) {\n      const tsDate = new Date(new Date(ts).toLocaleString(\"en-US\", { timeZone: \"Asia/Kolkata\" }));\n      if (tsDate > threshold) duplicate = r;\n    }\n  }\n\n  // Daily count (Lead ID contains todayStr)\n  const leadId = (r[\"Lead ID\"] || \"\").toString();\n  if (leadId.includes(todayStr)) dayCount++;\n}\n\n// Generate new Lead ID\n// Pattern: COMPANYSHORT-YYYYMMDD-SEQ\nconst seq = (dayCount + 1).toString().padStart(3, \"0\");\nconst leadIdFinal = `${compShort}-${todayStr}-${seq}`;\n\nreturn [\n  {\n    json: {\n      duplicate,\n      dayCount,\n      lead_id: leadIdFinal,\n      company_short: compShort,\n      date: todayStr,\n      parsed // keep AI parsed data attached\n    }\n  }\n];\n"
+      },
+      "name": "Dedup & Count - add lead-ID",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -336,
+        128
+      ],
+      "id": "2fc96fa1-da63-455b-8951-d7f09f5c5919"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Function node: parse frontend webhook JSON payload\n// Expected input shape:\n// items[0].json.body = {\n//   leadId,\n//   name,\n//   email,\n//   designation,\n//   type,\n//   receivedAt\n// }\n\nfunction titleCase(s) {\n  return s\n    .split(/\\s+/)\n    .map(w => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : '')\n    .join(' ');\n}\n\nfunction emailIsValid(email) {\n  const re = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n  return re.test(email);\n}\n\nconst item = items[0];\nconst j = item.json || {};\nconst body = j.body || {};\n\n// Extract fields\nlet LeadID = body.leadId || null;\nlet name = body.name || null;\nlet email = body.email || null;\nlet title = body.designation || null;\nlet type = body.type || null;\nlet receivedAt = body.receivedAt || null;\n\n// Normalize\nif (LeadID) LeadID = LeadID.trim();\nif (name) name = titleCase(name.trim());\nif (email) email = email.trim().toLowerCase();\nif (title) title = title.trim();\nif (type) type = type.trim();\n\n// Validate email\nconst email_valid = email ? emailIsValid(email) : false;\n\n// Validate required fields\nlet error = null;\nif (!LeadID) error = \"Missing leadId\";\nelse if (!name) error = \"Missing name\";\nelse if (!email) error = \"Missing email\";\nelse if (!email_valid) error = \"Invalid email\";\n\n// Normalize receivedAt\nlet receivedAt_iso = null;\nif (receivedAt) {\n  try {\n    receivedAt_iso = new Date(receivedAt).toISOString();\n  } catch (e) {\n    receivedAt_iso = null;\n  }\n}\n\n// Return clean parsed object\nreturn [\n  {\n    json: {\n      raw_body: body,\n      LeadID,\n      name,\n      email,\n      title,\n      type,\n      email_valid,\n      error,\n      receivedAt: receivedAt || null,\n      receivedAt_iso,\n      request_meta: {\n        ip:\n          j.headers?.[\"cf-connecting-ip\"] ||\n          j.headers?.[\"true-client-ip\"] ||\n          null,\n        country: j.headers?.[\"cf-ipcountry\"] || null,\n        user_agent: j.headers?.[\"user-agent\"] || null,\n        executionMode: j.executionMode || null\n      }\n    }\n  }\n];\n"
+      },
+      "name": "Extract Recipient Inputs",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -1024,
+        1040
+      ],
+      "id": "d2706e2c-60ba-4e01-90be-fb38a63f8a0e"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "fieldsToMatchString": "LeadID",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -448,
+        1024
+      ],
+      "id": "c9f12dc7-10b0-4a7b-b1da-6ae075dbdb11",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "LeadID",
+              "lookupValue": "={{ $json.lead_id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -128,
+        304
+      ],
+      "id": "6a8c30fa-114c-4dbd-bf6b-7f593b7b0a1f",
+      "name": "Get rows for deduplicate",
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Function node: parse Gemini JSON output, extract lead_id/type/email, return clean output\n// Returns: [ { json: { lead_id, type, email, html, tracking } }, ... ]\n\n// Helper: basic email validator\nfunction isValidEmail(e) {\n  if (!e || typeof e !== \"string\") return false;\n  const re = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n  return re.test(e.trim());\n}\n\n// Helper: extract value from HTML comments like <!--key=\"value\"-->\nfunction extractFromComment(html, key) {\n  if (!html) return null;\n  const re = new RegExp('<!--\\\\s*' + key + '\\\\s*=\\\\s*\"([^\"]+)\"\\\\s*-->', 'i');\n  const m = html.match(re);\n  return m ? m[1].trim() : null;\n}\n\n// Try to pull the raw text Gemini returned (handles common shapes)\nfunction getRawFromItem(json) {\n  return (\n    json?.content?.parts?.[0]?.text ||\n    json?.candidates?.[0]?.content?.parts?.[0]?.text ||\n    null\n  );\n}\n\nconst items = $items();\n\nreturn items.map(item => {\n  const input = item.json || {};\n\n  // 1) extract raw text containing the JSON block\n  const raw = getRawFromItem(input);\n  if (!raw) {\n    // If no raw content, still try to fall back to parsed fields if present\n    const fallbackHtml = input.parsed?.html || input.html || \"\";\n    const fallbackTracking = input.parsed?.tracking || input.tracking || \"\";\n    // try to extract from fallbackHtml comments\n    const leadFromComment = extractFromComment(fallbackHtml, \"lead_id\") || extractFromComment(fallbackHtml, \"LeadID\") || extractFromComment(fallbackHtml, \"leadid\");\n    const typeFromComment = extractFromComment(fallbackHtml, \"Type\") || extractFromComment(fallbackHtml, \"type\");\n    // email scan\n    let email = input.email || input.row?.Email || input.row?.email || null;\n    if (!email) {\n      const m = (fallbackHtml || \"\").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);\n      if (m && isValidEmail(m[0])) email = m[0];\n    }\n    return {\n      json: {\n        lead_id: leadFromComment || input.lead_id || \"UNKNOWN-LEAD-ID\",\n        type: typeFromComment || input.type || \"UNKNOWN-TYPE\",\n        email: (email && isValidEmail(email)) ? email : (input.email || \"UNKNOWN-EMAIL\"),\n        html: fallbackHtml || \"\",\n        tracking: fallbackTracking || \"\"\n      }\n    };\n  }\n\n  // 2) remove ```json wrapper if present and trim\n  const cleaned = raw\n    .replace(/^```json\\s*/i, '')\n    .replace(/```$/i, '')\n    .trim();\n\n  // 3) parse JSON safely\n  let parsed;\n  try {\n    parsed = JSON.parse(cleaned);\n  } catch (err) {\n    // If parsing fails, return best-effort fallback (include cleaned string in html)\n    const emailScan = (cleaned || \"\").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);\n    const fallbackEmail = emailScan && isValidEmail(emailScan[0]) ? emailScan[0] : (input.email || \"UNKNOWN-EMAIL\");\n    const leadFromComment = extractFromComment(cleaned, \"lead_id\") || extractFromComment(cleaned, \"LeadID\") || input.lead_id || \"UNKNOWN-LEAD-ID\";\n    const typeFromComment = extractFromComment(cleaned, \"Type\") || extractFromComment(cleaned, \"type\") || input.type || \"UNKNOWN-TYPE\";\n\n    return {\n      json: {\n        lead_id: leadFromComment,\n        type: typeFromComment,\n        email: fallbackEmail,\n        html: cleaned,\n        tracking: input.tracking || \"\"\n      }\n    };\n  }\n\n  // 4) parsed is valid. Pull fields:\n  const parsedHtml = parsed.html || \"\";\n  const parsedTracking = parsed.tracking || \"\";\n\n  // Prefer workflow/sheet fields, then hidden HTML comment, then parsed fields, then scan\n  let lead_id =\n    input.lead_id ||\n    input.leadId ||\n    input.row?.LeadID ||\n    input.row?.[\"Lead ID\"] ||\n    extractFromComment(parsedHtml, \"lead_id\") ||\n    extractFromComment(parsedHtml, \"LeadID\") ||\n    parsed.lead_id ||\n    parsed.leadId ||\n    null;\n\n  if (!lead_id) {\n    // scan for obvious token like <!--lead_id=\"...-->\n    lead_id = \"UNKNOWN-LEAD-ID\";\n  }\n\n  let type =\n    input.type ||\n    input.row?.type ||\n    input.row?.Type ||\n    extractFromComment(parsedHtml, \"Type\") ||\n    extractFromComment(parsedHtml, \"type\") ||\n    parsed.type ||\n    null;\n\n  if (!type) type = \"UNKNOWN-TYPE\";\n\n  let email =\n    input.email ||\n    input.row?.Email ||\n    input.row?.email ||\n    input.row?.[\"Work email\"] ||\n    parsed.email ||\n    (parsed.contact && parsed.contact.email) ||\n    null;\n\n  if (!email) {\n    // try comment or scan HTML\n    const emailFromComment = extractFromComment(parsedHtml, \"Email\") || extractFromComment(parsedHtml, \"email\");\n    if (emailFromComment && isValidEmail(emailFromComment)) email = emailFromComment;\n  }\n  if (!email) {\n    const m = (parsedHtml || \"\").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);\n    if (m && isValidEmail(m[0])) email = m[0];\n  }\n  if (!email) email = \"UNKNOWN-EMAIL\";\n\n  // 5) return the clean object (html and tracking left exactly as parsed)\n  return {\n    json: {\n      lead_id,\n      type,\n      email,\n      html: parsedHtml,\n      tracking: parsedTracking\n    }\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1056,
+        1104
+      ],
+      "id": "b35b249a-67bc-44f2-acf1-1786304eaff8",
+      "name": "HTML-Separator"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n-safe CTA + Pixel URL builder (robust replacements + extraction)\n// - preserves your qs helper and returned shape\n// - extracts lead_id/type/email from json, row fields, or hidden HTML comments\n// - supports moustache, EJS, HTML-escaped EJS, escaped-quote forms\n// - safety-net: forces href on anchors with classes like button/btn/cta-button if href unresolved\n\n// Helper: build query string safely\nfunction qs(params) {\n  return Object.entries(params)\n    .filter(([_, v]) => v !== undefined && v !== null && v !== \"\")\n    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)\n    .join(\"&\");\n}\n\n// Helper: basic email validator\nfunction isValidEmail(e) {\n  if (!e || typeof e !== \"string\") return false;\n  const re = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n  return re.test(e.trim());\n}\n\n// Helper: extract value from HTML comments like <!--key=\"value\"-->\nfunction extractFromComment(html, key) {\n  if (!html) return null;\n  const re = new RegExp('<!--\\\\s*' + key + '\\\\s*=\\\\s*\"([^\"]+)\"\\\\s*-->', 'i');\n  const m = html.match(re);\n  return m ? m[1].trim() : null;\n}\n\n// Helper: unescape common escaped forms in raw JSON strings\nfunction unescapeQuotedTokens(s) {\n  if (!s || typeof s !== \"string\") return s;\n  // convert \\\" to \" and \\' to ' and remove excess backslashes before < and >\n  return s.replace(/\\\\\"/g, '\"').replace(/\\\\'/g, \"'\").replace(/\\\\</g, \"<\").replace(/\\\\>/g, \">\");\n}\n\nconst TRACK_BASE = process.env.TRACK_BASE || 'https://track.creaticore.in'; // override later if needed\nconst items = $items();\n\nreturn items.map(item => {\n  const json = item.json || {};\n\n  // original html body (may contain EJS/moustache or escaped forms)\n  let html = (json.html || \"\").toString();\n\n  // try to unescape if the HTML is double-escaped in the JSON string\n  const html_unescaped = unescapeQuotedTokens(html);\n\n  // -------------------------\n  // Extract lead_id, type, email\n  // -------------------------\n  let lead_id =\n    json.lead_id ||\n    json.leadId ||\n    json.row?.LeadID ||\n    json.row?.[\"Lead ID\"] ||\n    json.row?.LeadId ||\n    null;\n\n  // try hidden comments in html (both original and unescaped)\n  if (!lead_id) lead_id = extractFromComment(html_unescaped, \"lead_id\") || extractFromComment(html_unescaped, \"LeadID\") || extractFromComment(html, \"lead_id\") || extractFromComment(html, \"LeadID\") || null;\n\n  // final strict behavior: throw if still missing (keeps your original strictness)\n  if (!lead_id) {\n    throw new Error(\"LeadID missing. Cannot inject tracking.\");\n  }\n\n  let type =\n    json.type ||\n    (typeof $input === \"function\" && $input(0) && $input(0).json && $input(0).json.type) ||\n    json.row?.type ||\n    json.row?.Type ||\n    null;\n\n  if (!type) type = extractFromComment(html_unescaped, \"Type\") || extractFromComment(html_unescaped, \"type\") || extractFromComment(html, \"Type\") || extractFromComment(html, \"type\") || \"UNKNOWN-TYPE\";\n\n  let email =\n    json.email ||\n    json.row?.Email ||\n    json.row?.email ||\n    json.row?.[\"Work email\"] ||\n    null;\n\n  // try comments and scanning\n  if (!email) {\n    const fromComment = extractFromComment(html_unescaped, \"Email\") || extractFromComment(html_unescaped, \"email\") || extractFromComment(html, \"Email\") || extractFromComment(html, \"email\");\n    if (fromComment && isValidEmail(fromComment)) email = fromComment;\n  }\n  if (!email) {\n    const m = (html_unescaped || html || \"\").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);\n    if (m && isValidEmail(m[0])) email = m[0];\n  }\n  if (!email) email = \"\";\n\n  // -------------------------\n  // Final target and URL build\n  // -------------------------\n  const finalTarget =\n    json.final_target_url ||\n    json.ctaUrl ||\n    json.row?.ctaUrl ||\n    \"https://creaticore.in/\";\n\n  const cta = `${TRACK_BASE}/click?${qs({\n    lead_id,\n    type,\n    target: finalTarget,\n  })}`;\n\n  const pixel = `${TRACK_BASE}/pixel?${qs({\n    lead_id,\n    type,\n  })}`;\n\n  // -------------------------\n  // Replacement logic\n  // -------------------------\n  // Work on unescaped HTML first, but we'll preserve original structure where possible\n  let updatedHtml = html_unescaped;\n\n  // list of token patterns mapped to whether they are pixel-like (true) or cta-like (false)\n  const tokenPatterns = [\n    // moustache / handlebars variants\n    { p: /\\{\\{\\s*cta_url\\s*\\}\\}/gi, pixel: false },\n    { p: /\\{\\{\\s*ctaLink\\s*\\}\\}/gi, pixel: false },\n    { p: /\\{\\{\\s*cta_link\\s*\\}\\}/gi, pixel: false },\n    { p: /\\{\\{\\s*ctaUrl\\s*\\}\\}/gi, pixel: false },\n    { p: /\\{\\{\\s*cta\\s*\\}\\}/gi, pixel: false },\n\n    { p: /\\{\\{\\s*tracking_pixel_url\\s*\\}\\}/gi, pixel: true },\n    { p: /\\{\\{\\s*trackingPixelUrl\\s*\\}\\}/gi, pixel: true },\n    { p: /\\{\\{\\s*tracking_pixel\\s*\\}\\}/gi, pixel: true },\n    { p: /\\{\\{\\s*pixel_url\\s*\\}\\}/gi, pixel: true },\n    { p: /\\{\\{\\s*pixel\\s*\\}\\}/gi, pixel: true },\n\n    // EJS-style plain\n    { p: /<%=\\s*cta_link\\s*%>/gi, pixel: false },\n    { p: /<%=\\s*ctaLink\\s*%>/gi, pixel: false },\n    { p: /<%=\\s*ctaUrl\\s*%>/gi, pixel: false },\n    { p: /<%=\\s*cta\\s*%>/gi, pixel: false },\n\n    { p: /<%=\\s*tracking_pixel_url\\s*%>/gi, pixel: true },\n    { p: /<%=\\s*trackingPixelUrl\\s*%>/gi, pixel: true },\n    { p: /<%=\\s*pixel_url\\s*%>/gi, pixel: true },\n    { p: /<%=\\s*pixel\\s*%>/gi, pixel: true },\n  ];\n\n  // HTML-escaped EJS and common escaped-quote forms\n  const escapedPatterns = [\n    { p: /&lt;%=\\s*cta_link\\s*%&gt;/gi, pixel: false },\n    { p: /&lt;%=\\s*tracking_pixel_url\\s*%&gt;/gi, pixel: true },\n    { p: /\\\\?\"<%=\\s*cta_link\\s*%>\"\\\\?/gi, pixel: false },\n    { p: /\\\\?'<%=\\s*cta_link\\s*%>'\\\\?/gi, pixel: false },\n    { p: /\\\\?\"<%=\\s*tracking_pixel_url\\s*%>\"\\\\?/gi, pixel: true },\n  ];\n\n  // Apply patterns\n  for (const t of tokenPatterns) {\n    updatedHtml = updatedHtml.replace(t.p, t.pixel ? pixel : cta);\n  }\n  for (const t of escapedPatterns) {\n    updatedHtml = updatedHtml.replace(t.p, t.pixel ? pixel : cta);\n  }\n\n  // Also replace literal common tokens to be extra safe\n  updatedHtml = updatedHtml.replace(/<%=\\s*cta_link\\s*%>/gi, cta);\n  updatedHtml = updatedHtml.replace(/<%=\\s*tracking_pixel_url\\s*%>/gi, pixel);\n  updatedHtml = updatedHtml.replace(/&lt;%=\\s*cta_link\\s*%&gt;/gi, cta);\n  updatedHtml = updatedHtml.replace(/&lt;%=\\s*tracking_pixel_url\\s*%&gt;/gi, pixel);\n\n  // -------------------------\n  // Safety-net: ensure anchors with button-like classes have usable hrefs\n  // target classnames: button, btn, cta-button, cta_btn, cta\n  updatedHtml = updatedHtml.replace(/<a\\b([^>]*)\\bclass=([\"'])([^\"']*)([\"'])([^>]*)>/gi, (fullMatch, beforeClass, q1, classNames, q2, afterClass) => {\n    const lowerClasses = (classNames || \"\").toLowerCase();\n    if (!/button|btn|cta/.test(lowerClasses)) return fullMatch;\n\n    const attrs = (beforeClass || \"\") + ` class=${q1}${classNames}${q1}` + (afterClass || \"\");\n    const hrefMatch = attrs.match(/\\bhref=([\"'])([^\"']*)\\1/i);\n\n    if (hrefMatch) {\n      const hrefValue = hrefMatch[2] || \"\";\n      // if href still has template tokens or is just empty, replace it\n      if (/(\\{\\{.*\\}\\}|<%=\\s*.*%>|&lt;%=|\\\\[\"']|\\\\\")/.test(hrefValue) || hrefValue.trim() === \"\") {\n        const newAttrs = attrs.replace(/\\bhref=([\"'])([^\"']*)\\1/i, `href=\"${cta}\"`);\n        return `<a${newAttrs}>`;\n      }\n      // valid href present — leave unchanged\n      return `<a${attrs}>`;\n    } else {\n      // inject href if missing\n      const newAttrs = attrs + ` href=\"${cta}\"`;\n      return `<a${newAttrs}>`;\n    }\n  });\n\n  // Fix img src tokens left unresolved\n  updatedHtml = updatedHtml.replace(/<img\\b([^>]*)\\bsrc=([\"'])([^\"']*)([\"'])([^>]*)>/gi, (m, pre, q, srcVal, q2, post) => {\n    if (/(\\{\\{.*\\}\\}|<%=\\s*.*%>|&lt;%=)/.test(srcVal)) {\n      const newAttrs = (pre || \"\") + ` src=\"${pixel}\" ${post || \"\"}`;\n      return `<img${newAttrs}>`;\n    }\n    return m;\n  });\n\n  // Final fallback: replace any lingering EJS or moustache tokens with CTA (aggressive safety)\n  updatedHtml = updatedHtml.replace(/<%=\\s*[^%>]+%>/g, cta);\n  updatedHtml = updatedHtml.replace(/\\{\\{\\s*[^}]+\\}\\}/g, cta);\n  updatedHtml = updatedHtml.replace(/&lt;%=\\s*[^&]+%&gt;/g, cta);\n\n  // If we unescaped input earlier, keep the structure intact but return updatedHtml (which is the unescaped result).\n  // If you prefer to preserve original escaping, you can re-escape here — but most email senders expect literal href/src.\n  try { console.log(\"CTA:\", cta, \"PIXEL:\", pixel); console.log(\"html_final_snippet:\", updatedHtml.slice(0,300)); } catch(e){}\n\n  return {\n    json: {\n      ...json,\n      lead_id,\n      type,\n      email,\n      html_final: updatedHtml,\n      cta_url: cta,\n      pixel_url: pixel,\n    },\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1296,
+        1104
+      ],
+      "id": "b1362d08-2791-4f00-9fc0-696830616596",
+      "name": "CTA-infuser"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "LeadID": "={{ $json.lead_id }}",
+            "Personalized email": "={{ $json.html_final }}",
+            "CTA url": "={{ $json.cta_url }}",
+            "Pixel url": "={{ $json.pixel_url }}",
+            "Email Type": "={{ $json.type }}"
+          },
+          "matchingColumns": [
+            "LeadID"
+          ],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1712,
+        1312
+      ],
+      "id": "53538de2-8371-4ae5-ab76-3dc81f977e06",
+      "name": "Update sheets with email",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Work email": "={{ $json.row.email }}",
+            "Name": "={{ $json.row.name }}",
+            "Enriched time": "={{ $now.toISO() }}",
+            "Desigination": "={{ $json.row.title }}",
+            "LeadID": "={{ $json.lead_id }}"
+          },
+          "matchingColumns": [
+            "LeadID"
+          ],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        144,
+        880
+      ],
+      "id": "113d43af-6f51-49d7-adb3-f9a0f79dcc05",
+      "name": "Update sheet with recipient details",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Function node code\n// Input: items array with item.json[\"Personalized email\"], item.json[\"LeadID\"], item.json[\"CTA url\"]\n// Output: items with .json.discordMessage and .json.plainEmail\n\nfunction decodeEntities(str) {\n  if (!str) return '';\n  // common named entities\n  const map = {\n    '&amp;': '&',\n    '&lt;': '<',\n    '&gt;': '>',\n    '&quot;': '\"',\n    '&#39;': \"'\",\n    '&nbsp;': ' ',\n  };\n  str = str.replace(/&(amp|lt|gt|quot|nbsp);/g, (m) => map[m] || m);\n  // numeric decimal\n  str = str.replace(/&#(\\d+);/g, (m, code) => String.fromCharCode(Number(code)));\n  // numeric hex\n  str = str.replace(/&#x([0-9a-fA-F]+);/g, (m, code) => String.fromCharCode(parseInt(code, 16)));\n  return str;\n}\n\nconst output = [];\n\nfor (const item of items) {\n  const html = (item.json['Personalized email'] || '') + '';\n  const leadID = item.json['LeadID'] || item.json['lead_id'] || '';\n  // extract subject from <!--subject--> ... <!--/subject-->\n  const subjMatch = html.match(/<!--\\s*subject\\s*-->([\\s\\S]*?)<!--\\s*\\/subject\\s*-->/i);\n  const subject = subjMatch ? subjMatch[1].trim() : '';\n\n  // Remove style and script blocks first\n  let cleaned = html\n    .replace(/<style[\\s\\S]*?>[\\s\\S]*?<\\/style>/gi, '')\n    .replace(/<script[\\s\\S]*?>[\\s\\S]*?<\\/script>/gi, '');\n\n  // Remove tracking pixel images (heuristic): any <img> containing 'pixel' or 'track' in src or attributes\n  cleaned = cleaned.replace(/<img\\b[^>]*(?:src\\s*=\\s*['\"][^'\"]*(?:pixel|track)[^'\"]*['\"]|[^>]*pixel[^>]*)[^>]*>/gi, '');\n\n  // Extract and keep CTA anchors as \"text (url)\"\n  cleaned = cleaned.replace(/<a\\s+[^>]*href=(['\"])(.*?)\\1[^>]*>([\\s\\S]*?)<\\/a>/gi, (m, quote, href, text) => {\n    // strip inner tags from text\n    const inner = text.replace(/<\\/?[^>]+(>|$)/g, '').trim();\n    return inner ? `${inner} (${href})` : `${href}`;\n  });\n\n  // Remove remaining HTML comments (we already extracted subject earlier)\n  cleaned = cleaned.replace(/<!--[\\s\\S]*?-->/g, '');\n\n  // Strip all remaining tags\n  cleaned = cleaned.replace(/<\\/?[^>]+(>|$)/g, '');\n\n  // Decode common HTML entities\n  cleaned = decodeEntities(cleaned);\n\n  // Normalize whitespace: collapse multiple spaces, tidy newlines\n  cleaned = cleaned\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/\\t+/g, ' ')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .split('\\n').map(line => line.trim()).filter(Boolean).join('\\n'); // trim each line and drop empty lines\n\n  // Build a Discord-friendly markdown message\n  const discordMessage =\n    `**Subject:** ${subject || '(no subject)'}\\n` +\n    `**Lead ID:** \\`${leadID || '(no id)'}\\`\\n\\n` +\n    `**Email preview:**\\n${cleaned}\\n\\n` +\n    `**CTA:** ${item.json['CTA url'] || '(no CTA)'}\\n`;\n\n  output.push({\n    json: {\n      leadID,\n      type: $input.first().json[\"Email Type\"],\n      subject,\n      plainEmail: cleaned,\n      discordMessage,\n    },\n  });\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1936,
+        1312
+      ],
+      "id": "b9056ae5-b1c4-4256-9075-da71d7ead8f7",
+      "name": "HTML to normal email"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Function node: parse frontend webhook JSON payload\n// Expected input shape:\n// items[0].json.body = {\n//   leadId,\n//   name,\n//   email,\n//   designation,\n//   type,\n//   receivedAt\n// }\n\nfunction titleCase(s) {\n  return s\n    .split(/\\s+/)\n    .map(w => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : '')\n    .join(' ');\n}\n\nfunction emailIsValid(email) {\n  const re = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n  return re.test(email);\n}\n\nconst item = items[0];\nconst j = item.json || {};\nconst body = j.body || {};\n\n// Extract fields\nlet LeadID = body.leadId || null;\nlet name = body.name || null;\nlet email = body.email || null;\nlet title = body.designation || null;\nlet type = body.type || null;\nlet receivedAt = body.receivedAt || null;\n\n// Normalize\nif (LeadID) LeadID = LeadID.trim();\nif (name) name = titleCase(name.trim());\nif (email) email = email.trim().toLowerCase();\nif (title) title = title.trim();\nif (type) type = type.trim();\n\n// Validate email\nconst email_valid = email ? emailIsValid(email) : false;\n\n// Validate required fields\nlet error = null;\nif (!LeadID) error = \"Missing leadId\";\nelse if (!name) error = \"Missing name\";\nelse if (!email) error = \"Missing email\";\nelse if (!email_valid) error = \"Invalid email\";\n\n// Normalize receivedAt\nlet receivedAt_iso = null;\nif (receivedAt) {\n  try {\n    receivedAt_iso = new Date(receivedAt).toISOString();\n  } catch (e) {\n    receivedAt_iso = null;\n  }\n}\n\n// Return clean parsed object\nreturn [\n  {\n    json: {\n      raw_body: body,\n      LeadID,\n      name,\n      email,\n      title,\n      type,\n      email_valid,\n      error,\n      receivedAt: receivedAt || null,\n      receivedAt_iso,\n      request_meta: {\n        ip:\n          j.headers?.[\"cf-connecting-ip\"] ||\n          j.headers?.[\"true-client-ip\"] ||\n          null,\n        country: j.headers?.[\"cf-ipcountry\"] || null,\n        user_agent: j.headers?.[\"user-agent\"] || null,\n        executionMode: j.executionMode || null\n      }\n    }\n  }\n];\n"
+      },
+      "name": "Extract Recipient Inputs1",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        1232
+      ],
+      "id": "6510765c-6bd4-4bd2-978e-f9d636a444ff"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "fieldsToMatchString": "LeadID",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -432,
+        1216
+      ],
+      "id": "ccc3217e-a89e-4f0b-b91d-4cb3f5993c3c",
+      "name": "Merge1"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Work email": "={{ $json.row.email }}",
+            "Name": "={{ $json.row.name }}",
+            "Enriched time": "={{ $json.row.discord_meta.timestamp }}",
+            "Desigination": "={{ $json.row.title }}",
+            "LeadID": "={{ $json.lead_id }}"
+          },
+          "matchingColumns": [
+            "LeadID"
+          ],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        128,
+        1344
+      ],
+      "id": "af9d017c-f2e8-4aa0-827b-606ecf44b3c6",
+      "name": "Update sheet with recipient details1",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "LeadID",
+              "lookupValue": "={{ $json.LeadID }}"
+            }
+          ]
+        },
+        "options": {
+          "returnFirstMatch": false
+        }
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -832,
+        1424
+      ],
+      "id": "656e6c7e-1217-4199-9d91-309425526ad4",
+      "name": "Get rows for matchup1",
+      "retryOnFail": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-2.5-flash",
+          "mode": "list",
+          "cachedResultName": "models/gemini-2.5-flash"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are an expert B2B cold-email copywriter and HTML designer. Produce exactly ONE JSON object (no extra text) with two keys: \"html\" and \"tracking\".\n\nRequirements for the \"html\" value:\n- mobile responsive and neatly aranged\n- Value must be a single string containing a complete HTML fragment starting with <html><body> and ending with </body></html>.\n- The HTML must include exactly one subject wrapper line at the top: <!--subject-->SHORT SUBJECT HERE<!--/subject-->.\n- The email must be visually responsive: include a meta viewport and simple inline CSS suitable for mobile and desktop. Keep CSS inline only (no external resources).\n- Use a Type A format: 1 short opener (1 sentence), 1 evidence sentence referencing 1–2 Observable_Clues, 1 sentence that pitches the Immediate_Attention quick-win (use it verbatim or paraphrase), 3 compact benefit bullets (<ul><li>), and 1 CTA sentence with a prominent button linking to {{cta_url}}.\n- Include signature - creaticore team (do not send link), tracking pixels (except a placeholder img src token), or hidden comments outside the HTML fragment.\n- Include an unobtrusive tracking-pixel IMG tag with src=\"{{tracking_pixel_url}}\" placed at the bottom of the body (this is a placeholder only; the tracking guide will explain how to replace it).\n- Use `name` for personalization. If `name` is missing, use `recipient_title`. If both are missing, fall back to `row[\"Job Title\"]`. Do not otherwise display or rely on the sheet's job title in the body.\n- If required fields are missing (company, Immediate_Attention), still produce the email using neutral phrasing and indicate missing data where appropriate.\n- Keep sentences concise (<=20 words). Subject <=80 characters.\n\nRequirements for the \"tracking\" value:\n- Provide a short plan (plain text) naming a recommended tracking method (one of: UTM + tracked CTA redirect, tracked CTA + 1x1 pixel opens, or link redirect via short link with click analytics). Choose the single best method for cold email outreach and explain why in 2–3 sentences.\n- Provide 4 actionable steps (numbered list) the user should perform to implement tracking end-to-end: how to generate the tracking CTA URL, how to host/enable the 1x1 pixel if needed, how to capture opens and clicks, and how to tie a CTA click back to the lead_id.\n- Include the exact placeholder tokens to use inside your HTML: `{{cta_url}}` for the CTA link and `{{tracking_pixel_url}}` for the 1x1 pixel URL.\n\nOutput rules:\n- Return only the JSON object, nothing else.\n- Use the exact variable names supplied in the User message.\n- Escape HTML entities in inserted variables.\nInclude a hidden metadata tag inside the HTML body containing the lead ID in this exact form:\n<!--lead_id=\"{{$json.lead_id }}\"-->\n<!--Type=\"{{$json.type }}\"-->\n<!--Email=\"{{ $json.row.email }}\"-->",
+              "role": "model"
+            },
+            {
+              "content": "=Use these injected variables to build the email and tracking instructions. Output must be exactly one JSON object with keys: \"html\" and \"tracking\".\n\nVariables (injected):\nname: {{$json[\"name\"]}}\nemail: {{$json[\"email\"]}}\ncompany: {{$json[\"Company\"]}}\nObservable_Clues: {{$json[\"Observable_Clues\"]}}            // may be JSON-stringified array or semicolon string\nAssumed_Problem: {{$json[\"Assumed_Problem\"]}}\nImmediate_Attention: {{$json[\"Immediate_Attention\"]}}\nfallback_job_title:{{ $json.row.title }} \nTask:\n1) Produce a responsive HTML cold email Type A using the rules in the System message. Use the variables above. Personalize with name; if name missing use fallback_job_title.\n2) Insert placeholders in the HTML where applicable:\n   - CTA link: use href=\"{{cta_url}}\"\n   - Tracking pixel: use <img src=\"{{tracking_pixel_url}}\" alt=\"\" width=\"1\" height=\"1\" style=\"display:none\" />\n3) For Observable_Clues: if the variable is a JSON string, use the first 1–2 items as human-readable evidence; if it's a semicolon/comma-separated string, parse and use 1–2 items.\n4) For Immediate_Attention: use it verbatim or paraphrase into one clear action sentence.\n5) Output format: a JSON object:\n   {\n     \"html\": \"<html>...full fragment including <!--subject-->...</html>\",\n     \"tracking\": \"short plan + numbered steps as plain text\"\n   }\n\nProduce the JSON now.\n"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        368,
+        1024
+      ],
+      "id": "95d3e24c-4876-43c8-9c81-a0a1618a0009",
+      "name": "Email-Type-1",
+      "retryOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "M1IbROkrFBynErr5",
+          "name": "creaticore26-content"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-2.5-flash",
+          "mode": "list",
+          "cachedResultName": "models/gemini-2.5-flash"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are an expert B2B cold-email copywriter and HTML designer. Produce exactly ONE JSON object (no extra text) with two keys: \"html\" and \"tracking\".\n\nRequirements for the \"html\" value:\n\nValue must be a single string containing a complete HTML fragment starting with <html><body> and ending with </body></html>.\n\nThe HTML must include exactly one subject wrapper line at the top: <!--subject-->SHORT SUBJECT HERE<!--/subject-->.\n\nThe email must be visually responsive: include a meta viewport and simple inline CSS suitable for mobile and desktop. Keep CSS inline only (no external resources).\n\nUse Type B format:\n\n1 short opener (1–2 sentences total).\n\n1 problem/stakes sentence that references 1–2 Observable_Clues (use those exact words where helpful).\n\n2 concise sentences that pitch the Immediate_Attention quick-win (use it verbatim or paraphrase).\n\n4 compact benefit bullets (<ul><li>).\n\n1 clear CTA sentence with a prominent button linking to <%= cta_link %> (EJS token).\n\nOptional: 1 short PS line (<=12 words) after the CTA, no signature.\n\nInclude an unobtrusive tracking-pixel IMG tag with src=\"<%= tracking_pixel_url %>\" placed at the bottom of the body (this is a placeholder only; the tracking guide will explain how to replace it).\n\nUse name for personalization. If name is missing, use recipient_title. Do not display or rely on the sheet's job title in the body.\n\nIf required fields are missing (company, Immediate_Attention), still produce the email using neutral phrasing and indicate missing data where appropriate in square brackets, e.g., [company missing].\n\nKeep sentences concise (<=20 words). Subject <=80 characters.\n\nEscape HTML entities in inserted variables.\n\nInclude hidden metadata tags inside the HTML body (exact, verbatim lines in this exact form):\n\n<!--lead_id=\"{{$json.lead_id }}\"-->\n<!--Type=\"{{$json.type }}\"-->\n<!--Email=\"{{ $json.row.email }}\"-->\n\n\n- Include signature - creaticore team (do not send link), additional hidden comments beyond the three lines above, or external resources.\n\nRequirements for the \"tracking\" value:\n\nProvide a single-line plan naming the recommended tracking method for cold email outreach (choose one of: \"tracked CTA + 1x1 pixel opens\", \"UTM + tracked CTA redirect\", or \"link redirect via short link with click analytics\"). In 1–2 sentences, explain why that single method is best for cold outreach.\n\nInclude the exact placeholder tokens to use inside your HTML for this Type B format: <%= cta_link %> for the CTA link and <%= tracking_pixel_url %> for the 1x1 pixel URL.\n\nOutput rules:\n\nReturn only the single JSON object, nothing else.\n\nUse the exact key names \"html\" and \"tracking\".\n\nDo not wrap the JSON in code fences.\n\nMake sure the HTML string uses EJS tokens exactly as specified (<%= cta_link %> and <%= tracking_pixel_url %>) and contains the three hidden metadata lines in the exact form shown above.",
+              "role": "model"
+            },
+            {
+              "content": "=Use these injected variables to build the email and tracking instructions. Output must be exactly one JSON object with keys: \"html\" and \"tracking\". Variables (injected): name: {{$json[\"name\"]}} email: {{$json[\"email\"]}} company: {{$json[\"Company\"]}} Observable_Clues: {{$json[\"Observable_Clues\"]}} // may be JSON-stringified array or semicolon string Assumed_Problem: {{$json[\"Assumed_Problem\"]}} Immediate_Attention: {{$json[\"Immediate_Attention\"]}} fallback_job_title:{{ $json.row.title }} Task: 1) Produce a responsive HTML cold email Type B using the rules in the System message. Use the variables above. Personalize with name; if name missing use fallback_job_title. 2) Insert placeholders in the HTML where applicable: - CTA link: use href=\"{{cta_url}}\" - Tracking pixel: use <img src=\"{{tracking_pixel_url}}\" alt=\"\" width=\"1\" height=\"1\" style=\"display:none\" /> 3) For Observable_Clues: if the variable is a JSON string, use the first 1–2 items as human-readable evidence; if it's a semicolon/comma-separated string, parse and use 1–2 items. 4) For Immediate_Attention: use it verbatim or paraphrase into one clear action sentence. 5) Output format: a JSON object: { \"html\": \"<html>...full fragment including <!--subject-->...</html>\", \"tracking\": \"short plan + numbered steps as plain text\" } Produce the JSON now."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        400,
+        1216
+      ],
+      "id": "d98eb2e1-d1e5-4a67-b3bc-10faec6a3739",
+      "name": "Email-Type-2",
+      "retryOnFail": true,
+      "executeOnce": false,
+      "alwaysOutputData": true,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "M1IbROkrFBynErr5",
+          "name": "creaticore26-content"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge recipient extract + Google Sheets row into a single item.\n// Returns exactly 1 output item (merged object).\n\nconst all = items.map(i => i.json || {});\n\n// helpers\nconst normKey = k => (k||\"\").toString().toLowerCase().replace(/\\s+/g,'').replace(/[^a-z0-9]/g,'');\nconst hasLeadId = obj => !!(obj && (obj.lead_id || obj.LeadID || obj.LeadId || obj[\"LeadID\"] || obj[\"Lead ID\"]));\nconst isLikelySheetRow = obj => {\n  if (!obj) return false;\n  // sheet rows often have many keys and some known headers\n  const keys = Object.keys(obj);\n  if (keys.length > 6) return true;\n  const joined = keys.map(k=>normKey(k)).join('|');\n  return joined.includes('company') || joined.includes('observableclues') || joined.includes('jobtitle') || joined.includes('leadid');\n};\n\n// Try to find sheet item and extract item\nlet sheetItem = null;\nlet extractItem = null;\n\nfor (const a of all) {\n  // If the item already contains nested row (some earlier nodes returned { row: {...} })\n  if (a && a.row && typeof a.row === 'object' && isLikelySheetRow(a.row)) {\n    sheetItem = a.row;\n    // If extract fields also exist on this same item, capture them\n    if (!extractItem && (a.lead_id || a.LeadID || a.name || a.email)) extractItem = a;\n    continue;\n  }\n  // If the item itself looks like a sheet row\n  if (isLikelySheetRow(a)) {\n    sheetItem = sheetItem || a;\n    continue;\n  }\n  // If the item looks like the extracted recipient object\n  if (!extractItem && (a.lead_id || a.LeadID || a.name || a.email || a.title)) {\n    extractItem = a;\n    continue;\n  }\n}\n\n// fallback: if none detected but there's at least one item, guess roles\nif (!sheetItem && all.length === 2) {\n  // pick the \"bigger\" object as sheet\n  const sizes = all.map(o => Object.keys(o||{}).length);\n  const idxSheet = sizes[0] >= sizes[1] ? 0 : 1;\n  sheetItem = all[idxSheet];\n  extractItem = all[1-idxSheet] || extractItem;\n} else if (!sheetItem && all.length === 1) {\n  // maybe the single item is the sheet with missing columns\n  sheetItem = all[0];\n}\n\n// Normalize values\nconst lead_id = (extractItem && (extractItem.lead_id || extractItem.LeadID || extractItem.LeadId))\n              || (sheetItem && (sheetItem.LeadID || sheetItem[\"Lead ID\"] || sheetItem.lead_id))\n              || null;\n\nconst name = (extractItem && (extractItem.name || extractItem.Name))\n          || (sheetItem && (sheetItem.Name || sheetItem.name))\n          || null;\n\nconst email = (extractItem && (extractItem.email || extractItem.Email || extractItem[\"Work email\"]))\n           || (sheetItem && (sheetItem.email || sheetItem[\"Work email\"] || sheetItem[\"Work email\"]))\n           || null;\n\nconst title = (extractItem && (extractItem.title || extractItem.Title || extractItem.designation))\n           || (sheetItem && (sheetItem[\"Job Title\"] || sheetItem.title || sheetItem[\"Designation\"]))\n           || null;\n\n// automation fields from sheet (exact keys may vary; fallback tolerant)\nconst Company = (sheetItem && (sheetItem[\"Company\"] || sheetItem[\"Business\"] || sheetItem.company)) || null;\nconst Observable_Clues = (sheetItem && (sheetItem[\"Observable Clues\"] || sheetItem[\"Observable_Clues\"] || sheetItem[\"ObservableClues\"] || sheetItem.observable_clues)) || null;\nconst Assumed_Problem = (sheetItem && (sheetItem[\"Assumed Problem\"] || sheetItem[\"Assumed problem\"] || sheetItem.assumed_problem)) || null;\nconst Immediate_Attention = (sheetItem && (sheetItem[\"Immediate Attention (Easy to Solve)\"] || sheetItem[\"Immediate Attention\"] || sheetItem.Immediate_Attention)) || null;\n\n// decide exists only if a sheet row was found and lead_id matches (if extract present)\nlet exists = !!sheetItem;\nif (exists && lead_id) {\n  // ensure IDs match or at least sheet contains the same ID\n  const sheetLead = (sheetItem.LeadID||sheetItem[\"Lead ID\"]||sheetItem.lead_id||\"\").toString().trim();\n  if (sheetLead && lead_id.toString().trim() && sheetLead !== lead_id.toString().trim()) {\n    exists = false;\n  }\n}\n\n// build merged output\nconst out = {\n  type: \"A\",\n  lead_id: lead_id || null,\n  exists: exists,\n  row: sheetItem || null,\n  name: name || null,\n  email: email || null,\n  title: title || null,\n  Company: Company || null,\n  Observable_Clues: Observable_Clues || null,\n  Assumed_Problem: Assumed_Problem || null,\n  Immediate_Attention: Immediate_Attention || null,\n  _debug: {\n    items_received: all.length,\n    sheet_detected: !!sheetItem,\n    extract_detected: !!extractItem\n  }\n};\n\nreturn [{ json: out }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -272,
+        1024
+      ],
+      "id": "f20ffd70-c22c-4028-ad3b-0569871e4067",
+      "name": "Filter function Type-A"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge recipient extract + Google Sheets row into a single item.\n// Returns exactly 1 output item (merged object).\n\nconst all = items.map(i => i.json || {});\n\n// helpers\nconst normKey = k => (k||\"\").toString().toLowerCase().replace(/\\s+/g,'').replace(/[^a-z0-9]/g,'');\nconst hasLeadId = obj => !!(obj && (obj.lead_id || obj.LeadID || obj.LeadId || obj[\"LeadID\"] || obj[\"Lead ID\"]));\nconst isLikelySheetRow = obj => {\n  if (!obj) return false;\n  // sheet rows often have many keys and some known headers\n  const keys = Object.keys(obj);\n  if (keys.length > 6) return true;\n  const joined = keys.map(k=>normKey(k)).join('|');\n  return joined.includes('company') || joined.includes('observableclues') || joined.includes('jobtitle') || joined.includes('leadid');\n};\n\n// Try to find sheet item and extract item\nlet sheetItem = null;\nlet extractItem = null;\n\nfor (const a of all) {\n  // If the item already contains nested row (some earlier nodes returned { row: {...} })\n  if (a && a.row && typeof a.row === 'object' && isLikelySheetRow(a.row)) {\n    sheetItem = a.row;\n    // If extract fields also exist on this same item, capture them\n    if (!extractItem && (a.lead_id || a.LeadID || a.name || a.email)) extractItem = a;\n    continue;\n  }\n  // If the item itself looks like a sheet row\n  if (isLikelySheetRow(a)) {\n    sheetItem = sheetItem || a;\n    continue;\n  }\n  // If the item looks like the extracted recipient object\n  if (!extractItem && (a.lead_id || a.LeadID || a.name || a.email || a.title)) {\n    extractItem = a;\n    continue;\n  }\n}\n\n// fallback: if none detected but there's at least one item, guess roles\nif (!sheetItem && all.length === 2) {\n  // pick the \"bigger\" object as sheet\n  const sizes = all.map(o => Object.keys(o||{}).length);\n  const idxSheet = sizes[0] >= sizes[1] ? 0 : 1;\n  sheetItem = all[idxSheet];\n  extractItem = all[1-idxSheet] || extractItem;\n} else if (!sheetItem && all.length === 1) {\n  // maybe the single item is the sheet with missing columns\n  sheetItem = all[0];\n}\n\n// Normalize values\nconst lead_id = (extractItem && (extractItem.lead_id || extractItem.LeadID || extractItem.LeadId))\n              || (sheetItem && (sheetItem.LeadID || sheetItem[\"Lead ID\"] || sheetItem.lead_id))\n              || null;\n\nconst name = (extractItem && (extractItem.name || extractItem.Name))\n          || (sheetItem && (sheetItem.Name || sheetItem.name))\n          || null;\n\nconst email = (extractItem && (extractItem.email || extractItem.Email || extractItem[\"Work email\"]))\n           || (sheetItem && (sheetItem.email || sheetItem[\"Work email\"] || sheetItem[\"Work email\"]))\n           || null;\n\nconst title = (extractItem && (extractItem.title || extractItem.Title || extractItem.designation))\n           || (sheetItem && (sheetItem[\"Job Title\"] || sheetItem.title || sheetItem[\"Designation\"]))\n           || null;\n\n// automation fields from sheet (exact keys may vary; fallback tolerant)\nconst Company = (sheetItem && (sheetItem[\"Company\"] || sheetItem[\"Business\"] || sheetItem.company)) || null;\nconst Observable_Clues = (sheetItem && (sheetItem[\"Observable Clues\"] || sheetItem[\"Observable_Clues\"] || sheetItem[\"ObservableClues\"] || sheetItem.observable_clues)) || null;\nconst Assumed_Problem = (sheetItem && (sheetItem[\"Assumed Problem\"] || sheetItem[\"Assumed problem\"] || sheetItem.assumed_problem)) || null;\nconst Immediate_Attention = (sheetItem && (sheetItem[\"Immediate Attention (Easy to Solve)\"] || sheetItem[\"Immediate Attention\"] || sheetItem.Immediate_Attention)) || null;\n\n// decide exists only if a sheet row was found and lead_id matches (if extract present)\nlet exists = !!sheetItem;\nif (exists && lead_id) {\n  // ensure IDs match or at least sheet contains the same ID\n  const sheetLead = (sheetItem.LeadID||sheetItem[\"Lead ID\"]||sheetItem.lead_id||\"\").toString().trim();\n  if (sheetLead && lead_id.toString().trim() && sheetLead !== lead_id.toString().trim()) {\n    exists = false;\n  }\n}\n\n// build merged output\nconst out = {\n  type: \"B\",\n  lead_id: lead_id || null,\n  exists: exists,\n  row: sheetItem || null,\n  name: name || null,\n  email: email || null,\n  title: title || null,\n  Company: Company || null,\n  Observable_Clues: Observable_Clues || null,\n  Assumed_Problem: Assumed_Problem || null,\n  Immediate_Attention: Immediate_Attention || null,\n  _debug: {\n    items_received: all.length,\n    sheet_detected: !!sheetItem,\n    extract_detected: !!extractItem\n  }\n};\n\nreturn [{ json: out }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -272,
+        1216
+      ],
+      "id": "7da2a894-7ed4-4086-8ae5-73101d94f727",
+      "name": "Filter function Type-B"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3056,
+        1088
+      ],
+      "id": "8dd8d998-d002-4af8-84f4-ed39921204b5",
+      "name": "Send email",
+      "webhookId": "018c4b90-56ad-43e3-8168-12ca697a09bf",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "tHKlKbDWOdpPFHlO",
+          "name": "Gmail account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Function node: compose Gmail-ready email from CTA-infuser output\n\n// Use the first input item (adjust if you expect multiple)\nconst input = (items && items[0] && items[0].json) || $input.first().json || null;\nif (!input) throw new Error(\"No input found. Expecting CTA-infuser output as the first input item.\");\n\n// Required fields\nconst lead_id = input.lead_id || (input.json && input.json.lead_id) || null;\nconst type = input.type || (input.json && input.json.type) || \"UNKNOWN\";\nconst to = input.email || (input.json && input.json.email) || null;\nlet html = input.html_final || input.html || \"\";\nconst cta_url = input.cta_url || \"\";\nconst pixel_url = input.pixel_url || \"\";\n\n// Basic validation\nif (!to) throw new Error(\"Recipient email missing (input.email).\");\nif (!html) throw new Error(\"HTML content missing (input.html_final or input.html).\");\n\n// Helper: extract subject from comment <!--subject-->...<!--/subject-->\nconst extractSubject = (source) => {\n  const m = source.match(/<!--\\s*subject\\s*-->([\\s\\S]*?)<!--\\s*\\/subject\\s*-->/i);\n  if (m && m[1]) {\n    return m[1].trim().slice(0, 80); // ensure <=80 chars\n  }\n  // Fallback: use short snippet of first text content\n  const txt = source.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n  return (txt.length > 80) ? txt.slice(0, 77) + \"...\" : txt;\n};\n\n// Inject CTA URL into first anchor if missing or empty\nconst ensureCtaOnAnchor = (source, cta) => {\n  if (!cta) return source;\n  // find first <a ...> tag\n  const aTagMatch = source.match(/<a\\b([^>]*)>([\\s\\S]*?)<\\/a>/i);\n  if (!aTagMatch) return source; // nothing to inject into\n  const fullTag = aTagMatch[0];\n  const attrs = aTagMatch[1];\n\n  // If href exists and non-empty, leave it. Otherwise, add href.\n  const hasHref = /href\\s*=\\s*[\"']([^\"']*)[\"']/i.test(attrs);\n  const hrefEmpty = hasHref && (attrs.match(/href\\s*=\\s*[\"']([^\"']*)[\"']/i)[1].trim() === \"\");\n\n  if (hasHref && !hrefEmpty) return source; // already has an href\n\n  // Build replacement attributes: ensure href, role, aria-label, target\n  const label = \"Schedule a Quick Chat\";\n  let newAttrs = attrs;\n\n  // remove existing href if empty\n  newAttrs = newAttrs.replace(/href\\s*=\\s*[\"'][^\"']*[\"']\\s*/i, '');\n\n  // ensure role and aria-label (don't duplicate if present)\n  if (!/role\\s*=\\s*[\"']button[\"']/i.test(newAttrs)) newAttrs += ` role=\"button\"`;\n  if (!/aria-label\\s*=/i.test(newAttrs)) newAttrs += ` aria-label=\"${label}\"`;\n  if (!/target\\s*=/i.test(newAttrs)) newAttrs += ` target=\"_blank\" rel=\"noopener noreferrer\"`;\n\n  // Add href at start of attributes\n  newAttrs = ` href=\"${cta}\" ${newAttrs.trim()}`;\n\n  const newTag = `<a${newAttrs}>${aTagMatch[2]}</a>`;\n  return source.replace(fullTag, newTag);\n};\n\n// Inject pixel src if missing on img that looks like the tracking pixel (1x1 or style display:none)\nconst ensurePixelSrc = (source, pixel) => {\n  if (!pixel) return source;\n  // find img tag with width=\"1\" height=\"1\" or style display:none\n  const imgMatch = source.match(/<img\\b([^>]*)>/i);\n  if (!imgMatch) return source;\n  const imgFull = imgMatch[0];\n  const imgAttrs = imgMatch[1];\n\n  const hasSrc = /src\\s*=\\s*[\"']([^\"']*)[\"']/i.test(imgAttrs);\n  const srcValue = hasSrc ? imgAttrs.match(/src\\s*=\\s*[\"']([^\"']*)[\"']/i)[1].trim() : \"\";\n\n  // If src present and non-empty, leave it\n  if (hasSrc && srcValue) return source;\n\n  // Otherwise, add/replace src attribute\n  let newImgAttrs = imgAttrs.replace(/src\\s*=\\s*[\"'][^\"']*[\"']\\s*/i, '');\n  newImgAttrs = ` src=\"${pixel}\" ${newImgAttrs.trim()}`;\n\n  const newImg = `<img${newImgAttrs}>`;\n  return source.replace(imgFull, newImg);\n};\n\n// Ensure CTA and pixel injected\nhtml = ensureCtaOnAnchor(html, cta_url);\nhtml = ensurePixelSrc(html, pixel_url);\n\n// Ensure the CTA <a> meets tappable area: add inline style minimum height if missing\nhtml = html.replace(/<a\\b([^>]*)style\\s*=\\s*[\"']([^\"']*)[\"']([^>]*)>/i, (m, beforeStyle, styleContent, after) => {\n  // if style exists, ensure min-height and padding\n  if (!/min-height/i.test(styleContent)) styleContent += '; min-height:44px; padding:12px 20px';\n  return `<a${beforeStyle}style=\"${styleContent}\"${after}>`;\n});\n// If there was no style attribute, add a sensible inline style to the first anchor\nif (!/<a\\b[^>]*style\\s*=/.test(html)) {\n  html = html.replace(/<a\\b([^>]*)>/i, (m, attrs) => {\n    // keep existing attrs and add inline style\n    if (/role\\s*=/i.test(attrs)) {\n      return `<a${attrs} style=\"min-height:44px; padding:12px 20px; display:inline-block;\">`;\n    } else {\n      return `<a${attrs} role=\"button\" aria-label=\"Schedule a Quick Chat\" style=\"min-height:44px; padding:12px 20px; display:inline-block;\">`;\n    }\n  });\n}\n\n// Extract subject\nconst subject = extractSubject(html);\n\n// Build plain-text fallback: simple strip of tags + include CTA link\nconst stripTags = s => (s || \"\").replace(/<\\/?(head|style|script|meta|link)[^>]*>/gi, '')\n                                 .replace(/<[^>]+>/g, ' ')\n                                 .replace(/\\s+/g, ' ')\n                                 .trim();\n\nlet text = stripTags(html);\nif (cta_url && !text.includes(cta_url)) {\n  text += `\\n\\nSchedule: ${cta_url}`;\n}\n\n// Build output object expected by Gmail node (use expression to map fields or set directly)\n// For Gmail node in n8n you can set: To = {{$json[\"to\"]}}, Subject = {{$json[\"subject\"]}}, HTML = {{$json[\"html\"]}}\n// Return single item with these fields\nreturn [{\n  json: {\n    to,\n    subject,\n    html,\n    text,\n    lead_id,\n    type,\n    cta_url,\n    pixel_url\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1728,
+        1104
+      ],
+      "id": "1bad3776-1c06-4d6a-a29f-c757619d7951",
+      "name": "Email composer"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1696,
+        816
+      ],
+      "id": "fbc90060-b823-49ae-80aa-ff119690c258",
+      "name": "Get row(s) in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "LeadID": "={{ $json.LeadID }}",
+            "Sent Date/Time": "={{ $json.now_ist_readable }}",
+            "Status": "=",
+            "Outreach Status": "=Sent"
+          },
+          "matchingColumns": [
+            "LeadID"
+          ],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3968,
+        944
+      ],
+      "id": "dc8e7538-20ff-49eb-822f-1e7509eef42d",
+      "name": "Update row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "996231b4-12a3-49ef-a8db-5dbee51c1064",
+              "leftValue": "={{ $json.labelIds }}",
+              "rightValue": "[\"SENT\"]",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3328,
+        1088
+      ],
+      "id": "56033563-14ab-4be8-87ca-cafb18d6e477",
+      "name": "If3"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        3616,
+        944
+      ],
+      "id": "c640b5b2-0e68-486a-8030-20aee76bb902",
+      "name": "Merge3"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jd receiver",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1552,
+        128
+      ],
+      "id": "554b88a0-a8fc-4f0d-ba8c-fec46ad69423",
+      "name": "JD-trigger",
+      "webhookId": "be71272b-8f93-4385-8c8f-a9c063607a55"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://google.serper.dev/search",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-KEY",
+              "value": "008ab82ea13ae28a3d11baa7f5d9ff7c7805ff1c"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"q\": \"\\\"{{ $json.parsed.Business }}\\\" founder OR \\\"{{ $json.parsed.Business }}\\\" CEO OR \\\"{{ $json.parsed.Business }}\\\" \\\"Head of Marketing\\\"\\\"\",\n  \"num\": 5\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        640,
+        144
+      ],
+      "id": "5dbd1c6c-b86f-4516-aba8-b38023374c33",
+      "name": "Serper- get decision maker"
+    },
+    {
+      "parameters": {
+        "jsCode": "const person = $json;\n\nif (!person.name || !person.domain) {\n  return [{ json: { status: \"email_generation_failed\" } }];\n}\n\nconst domain = person.domain.toLowerCase();\nconst parts = person.name.toLowerCase().split(\" \");\n\nif (parts.length < 2) {\n  return [{ json: { status: \"invalid_name_format\" } }];\n}\n\nconst first = parts[0];\nconst last = parts[1];\n\nconst emails = [\n  `${first}.${last}@${domain}`,\n  `${first}@${domain}`,\n  `${first[0]}.${last}@${domain}`,\n  `${first}${last[0]}@${domain}`\n];\n\nreturn emails.map(e => ({\n  json: {\n    name: person.name,\n    role: person.role,\n    domain,\n    Business: $input.first().json.company,\n    email: e,\n    status: \"email_candidate\"\n  }\n}));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1888,
+        160
+      ],
+      "id": "70373100-e6c4-4869-8122-6882df4bcf9c",
+      "name": "Spinning email names(prediction)"
+    },
+    {
+      "parameters": {
+        "url": "https://dns.google/resolve",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "=name",
+              "value": "={{ $json.domain }}"
+            },
+            {
+              "name": "type",
+              "value": "MX"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2192,
+        288
+      ],
+      "id": "32fe9a78-2c20-488e-833f-0db9bfa06e2f",
+      "name": "Validating MX with google DNS",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Take first response only, others are duplicates\nconst res = Array.isArray($json) ? $json[0] : $json;\n\nif (res.Answer && res.Answer.length > 0) {\n  return [{\n    json: {\n      ...$input.first().json,\n      mx_status: \"valid\",\n      mx_provider: res.Answer[0].data\n    }\n  }];\n}\n\nreturn [{\n  json: {\n    ...$input.first().json,\n    mx_status: \"invalid\"\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2384,
+        288
+      ],
+      "id": "2c9117cd-1d6f-4997-b3b3-bb7237535f2d",
+      "name": "selecting one output"
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch"
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        2832,
+        176
+      ],
+      "id": "3cb331b4-4e68-41df-91ee-1dd983f60f9b",
+      "name": "If valid possible email pass through"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/smtp-check",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"email\": \"{{ $json.email }}\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        3168,
+        288
+      ],
+      "id": "3779a3ab-46bd-4c97-998d-7c69c498d2e6",
+      "name": "SMTP check",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "no_clear_decision_maker",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "83c07008-6c49-47b9-8db7-13e7aa67d462"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "791ff313-6f03-41a5-b435-e8a0622d33f9",
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "no_clear_decision_maker",
+                    "operator": {
+                      "type": "string",
+                      "operation": "notEquals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        1504,
+        144
+      ],
+      "id": "630239b8-f945-408f-8bc1-b490e6b134e5",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "fieldsToMatchString": "email",
+        "joinMode": "enrichInput2",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        3904,
+        192
+      ],
+      "id": "16e3a6c8-8ed9-4a15-bb1b-462e0db4ce36",
+      "name": "winner merger"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all().map(i => i.json);\n\nif (!items.length) {\n  return [{ json: { status: \"no_email_candidates\" } }];\n}\n\n// helper to score email patterns\nfunction score(email) {\n  const local = email.split(\"@\")[0];\n\n  if (local.includes(\".\")) {\n    const parts = local.split(\".\");\n    if (parts.length === 2 && parts[0].length > 1 && parts[1].length > 1) {\n      return 100; // first.last\n    }\n  }\n\n  if (!local.includes(\".\")) {\n    return 80; // first\n  }\n\n  if (/^[a-z]\\.[a-z]+$/.test(local)) {\n    return 60; // f.last\n  }\n\n  return 10; // everything else\n}\n\n// filter out hard invalids (just in case)\nconst candidates = items.filter(i => i.smtp_status !== \"invalid\");\n\nif (!candidates.length) {\n  return [{ json: { status: \"all_emails_invalid\" } }];\n}\n\n// pick the best-scored email\nconst winner = candidates\n  .map(e => ({ ...e, _score: score(e.email) }))\n  .sort((a, b) => b._score - a._score)[0];\n\nreturn [{\n  json: {\n    email: winner.email,\n    smtp_status: winner.smtp_status,\n    selection_reason: \"best_pattern_unknown\",\n    status: \"email_selected\"\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3648,
+        272
+      ],
+      "id": "fa50e464-1a29-4a01-944d-c2aa94fa9e00",
+      "name": "SMTP Winner"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f6c555c6-1ae3-400a-a687-01d3eac9c6a3",
+              "name": "LeadId",
+              "value": "={{ $json.lead_id }}",
+              "type": "string"
+            },
+            {
+              "id": "a31ca991-47af-4c36-9a51-b85811656dae",
+              "name": "Business",
+              "value": "={{ $json.parsed.Business }}",
+              "type": "string"
+            },
+            {
+              "id": "c303abbe-ae80-4681-b501-fd3da11c7468",
+              "name": "LinkedIn Handle",
+              "value": "={{ $json.parsed[\"LinkedIn Handle\"] }}",
+              "type": "string"
+            },
+            {
+              "id": "59917ae8-8c5d-481d-ab80-810ddbeaac82",
+              "name": "Observable Clues",
+              "value": "={{ $json.parsed[\"Observable Clues\"] }}",
+              "type": "array"
+            },
+            {
+              "id": "8bb0a006-5152-4ad2-bf29-e7b8112290f9",
+              "name": "Assumed Problem",
+              "value": "={{ $json.parsed[\"Assumed Problem\"] }}",
+              "type": "string"
+            },
+            {
+              "id": "7c679a65-33bf-417f-9706-37a8c65ad55c",
+              "name": "Immediate Attention (Easy to Solve)",
+              "value": "={{ $json.parsed[\"Immediate Attention (Easy to Solve)\"] }}",
+              "type": "string"
+            },
+            {
+              "id": "db963d41-fcbd-4b96-a7a8-8680d42ccca1",
+              "name": "Confidence (1–5)",
+              "value": "={{ $json.parsed[\"Confidence (1–5)\"] }}",
+              "type": "number"
+            },
+            {
+              "id": "182b5677-ce76-41ee-8372-aa5d6c18fdb1",
+              "name": "City",
+              "value": "={{ $json.parsed.City }}",
+              "type": "string"
+            },
+            {
+              "id": "5bf3d2ad-3367-4636-a570-0433c3cb8527",
+              "name": "Company Size",
+              "value": "={{ $json.parsed[\"Company Size\"] }}",
+              "type": "string"
+            },
+            {
+              "id": "d9198db9-6f2c-446f-b24c-fe8d07350094",
+              "name": "Type",
+              "value": "={{ $json.parsed.Type }}",
+              "type": "string"
+            },
+            {
+              "id": "46887e35-5929-4e7a-8845-6095017087df",
+              "name": "Job Title",
+              "value": "={{ $json.parsed[\"Job Title\"] }}",
+              "type": "string"
+            },
+            {
+              "id": "aa5fee21-d5a8-41a2-bc33-dfc9cb55abe0",
+              "name": "date",
+              "value": "={{ $json.date }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        544,
+        -112
+      ],
+      "id": "6daeec50-64ce-47b4-997f-482eb617b84c",
+      "name": "Edit Fields1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "080bc01b-899e-472b-acd5-9d233eedaa5c",
+              "leftValue": "={{ $json.mx_status }}",
+              "rightValue": "valid",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2592,
+        288
+      ],
+      "id": "077cdb70-5016-4d28-aa49-f78edb9e7b93",
+      "name": "If4"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "080bc01b-899e-472b-acd5-9d233eedaa5c",
+              "leftValue": "={{ $json.smtp_status }}",
+              "rightValue": "unknown",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "b49d55ee-0b0a-46b6-b972-d234ae5b9db9",
+              "leftValue": "={{ $json.smtp_status }}",
+              "rightValue": "valid",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "463e4b94-ad49-4149-be78-f52703562bb3",
+              "leftValue": "={{ $json.smtp_status }}",
+              "rightValue": "catch_all",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        3376,
+        288
+      ],
+      "id": "360a042e-42fe-43bb-bded-81ba60fab258",
+      "name": "If5"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-details-receiver",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1584,
+        1120
+      ],
+      "id": "f8eed868-5281-4a23-82dd-293dac8f0333",
+      "name": "INFO-Trigger",
+      "webhookId": "bcae22d7-ae51-4aeb-89ff-f90b58295836"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.body.type }}",
+                    "rightValue": "Type-A",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "e3959886-a6c2-4734-b82a-8361a45a1ef0"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "c6838a90-c9a2-49a7-b474-41bd3f49c7ed",
+                    "leftValue": "={{ $json.body.type }}",
+                    "rightValue": "Type-B",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        -1376,
+        1120
+      ],
+      "id": "39d6a8a8-c7a0-4751-920e-20b3b23ed59d",
+      "name": "Switch1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"message\" :\"{{ $json.status }}\",\n  \"otherField\":\"{{ $json.reasoning }}\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1808,
+        0
+      ],
+      "id": "b80c2a24-6af1-4cd4-b20e-24150ce46e0b",
+      "name": "Notification"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "7e44875b-046d-4d13-a5d3-f207629e4323",
+              "leftValue": "={{ $json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -624,
+        848
+      ],
+      "id": "33454f9d-d95f-4716-80e8-82db75464466",
+      "name": "If2"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Company": "={{ $json.Business }}",
+            "LinkedIn Handle": "={{ $json[\"LinkedIn Handle\"] }}",
+            "Observable Clues": "={{ $json[\"Observable Clues\"] }}",
+            "Assumed Problem": "={{ $json[\"Assumed Problem\"] }}",
+            "Immediate Attention (Easy to Solve)": "={{ $json[\"Immediate Attention (Easy to Solve)\"] }}",
+            "Confidence-(1–5)": "={{ $json[\"Confidence (1–5)\"] }}",
+            "City": "={{ $json.City }}",
+            "Company Size": "={{ $json.City }}",
+            "Job Title": "={{ $json[\"Job Title\"] }}",
+            "Date": "={{ $json.date }}",
+            "Industry Type": "={{ $json.Type }}",
+            "Status": "=",
+            "LeadID": "={{ $json.LeadId }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        800,
+        -336
+      ],
+      "id": "64489f44-01b3-491d-bf6a-1f59757dc793",
+      "name": "Append leads in sheet1",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        4096,
+        -96
+      ],
+      "id": "092200fc-8f2f-443f-9deb-92f77af16500",
+      "name": "Merge2"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Company": "={{ $json.Business }}",
+            "LinkedIn Handle": "={{ $json[\"LinkedIn Handle\"] }}",
+            "Observable Clues": "={{ $json[\"Observable Clues\"] }}",
+            "Assumed Problem": "={{ $json[\"Assumed Problem\"] }}",
+            "Immediate Attention (Easy to Solve)": "={{ $json[\"Immediate Attention (Easy to Solve)\"] }}",
+            "Confidence-(1–5)": "={{ $json[\"Confidence (1–5)\"] }}",
+            "City": "={{ $json.City }}",
+            "Company Size": "={{ $json.City }}",
+            "Job Title": "={{ $json[\"Job Title\"] }}",
+            "LeadID": "={{ $json.lead_id }}",
+            "Date": "={{ $json.date }}",
+            "Industry Type": "={{ $json.Type }}",
+            "Status": "=",
+            "Name": "{{ $json.name }}",
+            "Desigination": "{{ $json.role }}",
+            "Work email": "{{ $json.email }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "LeadID",
+              "displayName": "LeadID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "LinkedIn Handle",
+              "displayName": "LinkedIn Handle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observable Clues",
+              "displayName": "Observable Clues",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assumed Problem",
+              "displayName": "Assumed Problem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Immediate Attention (Easy to Solve)",
+              "displayName": "Immediate Attention (Easy to Solve)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Confidence-(1–5)",
+              "displayName": "Confidence-(1–5)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Size",
+              "displayName": "Company Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry Type",
+              "displayName": "Industry Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Desigination",
+              "displayName": "Desigination",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work email",
+              "displayName": "Work email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Enriched time",
+              "displayName": "Enriched time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Personalized email",
+              "displayName": "Personalized email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Channel",
+              "displayName": "Outreach Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "CTA url",
+              "displayName": "CTA url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pixel url",
+              "displayName": "Pixel url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email Type",
+              "displayName": "Email Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Outreach Status",
+              "displayName": "Outreach Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Sent Date/Time",
+              "displayName": "Sent Date/Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        4352,
+        -96
+      ],
+      "id": "83673e3c-1509-4577-ac14-f28ecf8659cd",
+      "name": "Append leads in sheet2",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "7e44875b-046d-4d13-a5d3-f207629e4323",
+              "leftValue": "={{ $json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -624,
+        1424
+      ],
+      "id": "f1e6fa14-5bb7-4767-af68-5af052e59a63",
+      "name": "If6"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "94fd74c5-3d07-497e-8f01-6dde6b6867fd",
+              "leftValue": 0,
+              "rightValue": 25,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2432,
+        944
+      ],
+      "id": "7ef1a455-4507-421a-92c1-3737e7a070ce",
+      "name": "If7"
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "useDataOfInput": 2
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        2768,
+        1088
+      ],
+      "id": "b801fb15-9558-49f8-94d6-e87cdf5b4e04",
+      "name": "Merge5"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"categoty\": \"notification\",\n  \"Message\" : \"MX Fail\",\n  \"otherField\" : \"-\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2832,
+        384
+      ],
+      "id": "289ec26a-00e1-479e-8664-281c426cd414",
+      "name": "MX notification"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"categoty\": \"notification\",\n  \"Message\" : \"SMTP Fail\",\n  \"otherField\" : \"-\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        3648,
+        480
+      ],
+      "id": "ae284071-4f65-493d-8385-83401cfcd050",
+      "name": "SMTP notification"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"categoty\": \"notification\",\n  \"Message\" : \"Email Sent\",\n  \"otherField\" : \"-\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        4256,
+        944
+      ],
+      "id": "379e841d-2301-47c6-9938-61feddc10285",
+      "name": "Email sent - notification"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"message\" :\"Lead not found\",\n  \"otherField\":\"Check Sheet\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -320,
+        832
+      ],
+      "id": "a76dce96-ccaf-4323-b786-04c0b38509aa",
+      "name": "No LEAD found Notification -A"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"message\" :\"Lead not found\",\n  \"otherField\":\"Check Sheet\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -320,
+        1408
+      ],
+      "id": "49d34522-74b7-48d8-837a-009d885332af",
+      "name": "No LEAD found Notification -B"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "=json",
+        "specifyBody": "json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={\n\"Lead ID\" : \"{{ $json.LeadId }}\",\n\n\"Company\" : \"{{ $json.Business }}\",\n\n\"Observable Clues\" : \"{{ $json[\"Observable Clues\"] }}\",\n\n\"Assumed Problem\" : \"{{ $json[\"Assumed Problem\"] }}\",\n\n\"Immediate Attention\" : \"{{ $json[\"Immediate Attention (Easy to Solve)\"] }}\",\n\n\"category\" : \"lead\",\n\n\"Type\" : \"{{ $json.Type }}\",\n\n\"Recipient Name\" : \"{{ $json.name }}\", \n\n\"Recipient Email\" : \"{{ $json.email }}\",\n\n\"Title\" : \"{{ $json.role }}\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        4592,
+        -96
+      ],
+      "id": "df902bf3-b8f5-4aa7-95eb-b19aa227b195",
+      "name": "Lead Sender - with Personal Detail"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps",
+          "mode": "list",
+          "cachedResultName": "Automation_leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Cold_Emails",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1FHA5vWyaMnR5LVx7PG3kpb6i-G_PwUSfHvubqUeQ2ps/edit#gid=0"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "LeadID",
+              "lookupValue": "={{ $json.LeadID }}"
+            }
+          ]
+        },
+        "options": {
+          "returnFirstMatch": false
+        }
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -832,
+        848
+      ],
+      "id": "afbb5979-c3fe-4b13-807a-a03c09889860",
+      "name": "Get rows for matchup",
+      "retryOnFail": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PoOIDZAyksH7f3nD",
+          "name": "creaticoremar"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"leadId\": \"{{ $json.LeadID }}\",\n  \"type\": \"{{ $json.type }}\",\n  \"subject\": \"{{ $json.subject }}\",\n  \"plainEmail\": \"{{ $json.plainEmail }}\",\n  \"categoty\": \"sent\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        3616,
+        1184
+      ],
+      "id": "94465cbd-2fb3-4f24-94d7-ea9e75661f94",
+      "name": "Email not sent"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"message\" :\"Email not found\",\n  \"otherField\":\"Check Gemini\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        992,
+        1344
+      ],
+      "id": "b54b6cc8-a45f-4c6b-88ec-b5640ff0461f",
+      "name": "Type-B Email error"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"message\" :\"Email not found\",\n  \"otherField\":\"Check Gemini\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        992,
+        896
+      ],
+      "id": "798e54d1-6bbc-4130-80c7-30d98d98b520",
+      "name": "Type-A Email error"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "a9c41f2c-0469-43a4-aa05-4b44cdb3ecbd",
+              "leftValue": "={{ $json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        752,
+        1216
+      ],
+      "id": "e2e168dc-52f3-493f-be9e-99b64c509fe4",
+      "name": "If json is empty - B"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "a9c41f2c-0469-43a4-aa05-4b44cdb3ecbd",
+              "leftValue": "={{ $json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        736,
+        1024
+      ],
+      "id": "8a457794-d38a-42f9-b122-581be1b6753e",
+      "name": "If-json is empty - A"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"leadId\": \"{{ $json.leadID }}\",\n  \"type\": \"{{ $json.type }}\",\n  \"subject\": \"{{ $json.subject }}\",\n  \"plainEmail\": \"{{ $json.plainEmail }}\",\n  \"categoty\": \"sent\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2256,
+        1312
+      ],
+      "id": "6c61130f-af2d-445e-9682-41e5dfc32e84",
+      "name": "Email Proof Approval sent"
+    },
+    {
+      "parameters": {
+        "jsCode": "const received_at = new Date().toLocaleString(\"en-CA\", { \n  timeZone: \"Asia/Kolkata\"\n});\n\nreturn [{\n  json: {\n    raw_jd:$input.first().json.body.jd ,\n    source: \"frontend\",\n    received_at,\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1232,
+        128
+      ],
+      "id": "1babe5bf-7757-4349-b725-e397c7819db0",
+      "name": "Add Timestamp"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Function node: return current IST time and count today's Sent Date rows\n// - Change \"Get Rows\" node name if needed\n// - Expects the Get Rows node to return an array of rows (objects) in $node[\"Get Rows\"].json\n\n// CONFIG\nconst SHEET_NODE_NAME = \"Get Rows\";      // adjust if your node has different name\nconst SENT_DATE_COL_NAMES = [\"Sent Date\",\"sent_date\",\"sentdate\",\"SentDate\",\"Sent Date/Time\"]; // tried variants\nconst DAILY_LIMIT = 25;\n\n// Helper: get current IST date/time\nfunction nowIST() {\n  const now = new Date();\n  // IST offset = +5:30 = 5.5 hours = 330 minutes\n  const istOffsetMinutes = 5 * 60 + 30;\n  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);\n  const ist = new Date(utc + istOffsetMinutes * 60000);\n\n  // Build ISO-like with +05:30\n  const pad = n => (n < 10 ? '0' + n : n);\n  const yyyy = ist.getFullYear();\n  const mm = pad(ist.getMonth() + 1);\n  const dd = pad(ist.getDate());\n  const hh = pad(ist.getHours());\n  const min = pad(ist.getMinutes());\n  const ss = pad(ist.getSeconds());\n  const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}+05:30`;\n  const human = `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss} IST`;\n  return { iso, human, dateObj: ist };\n}\n\n// Helper: normalize keys\nconst normKey = k => (k||\"\").toString().trim().toLowerCase().replace(/\\s+/g, '').replace(/[^a-z0-9]/g, '');\n\n// Helper: find Sent Date value from a row object\nconst getSentDateValue = (row) => {\n  if (!row || typeof row !== 'object') return null;\n  for (const k of Object.keys(row)) {\n    const nk = normKey(k);\n    for (const candidate of SENT_DATE_COL_NAMES) {\n      if (nk === candidate.toLowerCase().replace(/\\s+/g,'').replace(/[^a-z0-9]/g,'')) {\n        return row[k];\n      }\n    }\n  }\n  return null;\n};\n\n// Helper: parse arbitrary date string into Date object (best-effort)\nconst parseDateBestEffort = (val) => {\n  if (!val) return null;\n  // If it's already a Date\n  if (val instanceof Date && !isNaN(val)) return val;\n  const s = val.toString().trim();\n\n  // Try direct Date parse\n  const d1 = new Date(s);\n  if (!isNaN(d1)) return d1;\n\n  // Try ISO without timezone by appending +05:30\n  const d2 = new Date(s + \"+05:30\");\n  if (!isNaN(d2)) return d2;\n\n  // Fallback numeric timestamp\n  const num = Number(s);\n  if (!isNaN(num)) return new Date(num);\n\n  return null;\n};\n\n// Helper: compare if two Date objects fall on the same IST calendar date\nconst sameISTDay = (dateA, dateB) => {\n  if (!dateA || !dateB) return false;\n  // convert both to IST local date parts\n  const toIST = (d) => {\n    const utc = d.getTime() + (d.getTimezoneOffset() * 60000);\n    const ist = new Date(utc + (5*60 + 30) * 60000);\n    return { y: ist.getFullYear(), m: ist.getMonth(), day: ist.getDate() };\n  };\n  const a = toIST(dateA);\n  const b = toIST(dateB);\n  return a.y === b.y && a.m === b.m && a.day === b.day;\n};\n\n// Get IST now\nconst now = nowIST();\n\n// Get rows from Sheets node\nlet sheetRows = [];\ntry {\n  if ($node && $node[SHEET_NODE_NAME]) {\n    // $node[\"Get Rows\"].json may be array of objects or an array of items (n8n v0.x shape)\n    const nodeOutput = $node[SHEET_NODE_NAME].json;\n    if (Array.isArray(nodeOutput)) {\n      // If each element is an item with .json, handle both shapes\n      if (nodeOutput.length && nodeOutput[0] && nodeOutput[0].json) {\n        sheetRows = nodeOutput.map(it => it.json || {});\n      } else {\n        sheetRows = nodeOutput;\n      }\n    } else if (Array.isArray($node[SHEET_NODE_NAME].json)) {\n      sheetRows = $node[SHEET_NODE_NAME].json;\n    } else {\n      // try $node[\"Get Rows\"].json as object -> array\n      sheetRows = Array.isArray($node[SHEET_NODE_NAME]) ? $node[SHEET_NODE_NAME] : [ $node[SHEET_NODE_NAME].json || {} ];\n    }\n  } else {\n    // fallback: no Get Rows node found -> try incoming items\n    sheetRows = (items || []).map(it => it.json || {});\n  }\n} catch (e) {\n  sheetRows = (items || []).map(it => it.json || {});\n}\n\n// Count today's entries\nlet todayCount = 0;\nfor (const r of sheetRows) {\n  const sdVal = getSentDateValue(r);\n  if (!sdVal) continue;\n  const parsedDate = parseDateBestEffort(sdVal);\n  if (!parsedDate) continue;\n  if (sameISTDay(parsedDate, now.dateObj)) todayCount++;\n}\n\n// Compose result\nconst remaining = Math.max(0, DAILY_LIMIT - todayCount);\n\nreturn [{\n  json: {\n    now_ist_iso: now.iso,\n    now_ist_readable: now.human,\n    today_count: todayCount,\n    daily_limit: DAILY_LIMIT,\n    remaining_quota: remaining,\n    // debug info\n    rows_checked: sheetRows.length,\n    LeadID: $input.first().json.lead_id\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2208,
+        944
+      ],
+      "id": "e359b112-7910-42e4-804d-ce600e7e4dfb",
+      "name": "Email limit Checker"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Gemini Output Parser\n\nconst items = $input.all();\n\nif (!items.length) {\n  return [{ json: { status: \"error\", reason: \"no_gemini_output\" } }];\n}\n\nconst raw = items[0].json;\n\n// -------- STEP 1: Extract text --------\nlet text;\ntry {\n  text = raw.content?.parts?.[0]?.text;\n} catch (e) {\n  return [{ json: { status: \"error\", reason: \"invalid_gemini_structure\" } }];\n}\n\nif (!text || typeof text !== \"string\") {\n  return [{ json: { status: \"error\", reason: \"missing_text_output\" } }];\n}\n\n// -------- STEP 2: Parse JSON --------\nlet parsed;\ntry {\n  parsed = JSON.parse(text);\n} catch (e) {\n  return [{\n    json: {\n      status: \"error\",\n      reason: \"invalid_json_from_gemini\",\n      raw_text: text\n    }\n  }];\n}\n\n// -------- STEP 3: Handle failure case --------\nif (parsed.status === \"no_clear_decision_maker\") {\n  return [{\n    json: {\n      status: \"no_clear_decision_maker\",\n      reasoning: parsed.reasoning || null\n    }\n  }];\n}\n\n// -------- STEP 4: Validate success payload --------\nconst requiredFields = [\"name\", \"role\", \"company\"];\n\nfor (const field of requiredFields) {\n  if (!parsed[field]) {\n    return [{\n      json: {\n        status: \"error\",\n        reason: \"missing_required_field\",\n        field\n      }\n    }];\n}\n\n// -------- STEP 5: Normalize output --------\nreturn [{\n  json: {\n    status: \"decision_maker_selected\",\n    name: parsed.name,\n    role: parsed.role,\n    company: parsed.company,\n    domain: parsed.domain_guess || null,\n    confidence: typeof parsed.confidence === \"number\" ? parsed.confidence : null,\n    reasoning: parsed.reasoning || null\n  }\n}];\n}"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        144
+      ],
+      "id": "aec53569-7e68-4089-8dac-e96d96769201",
+      "name": "parse Gemini and extract decision maker"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "80fbcd31-d102-40ee-ba81-0ce67e9a5a18",
+              "leftValue": "={{ $json.LeadID }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        80,
+        304
+      ],
+      "id": "56433885-b070-4cfa-b0dd-e2d52e2718f5",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\": \"notification\",\n  \"Message\" : \"duplicate lead\",\n  \"otherField\" : \"-\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        320,
+        384
+      ],
+      "id": "4058dc45-c42a-4f8e-a8b2-ba0ae9d1774f",
+      "name": "MX notification1"
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch"
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        320,
+        144
+      ],
+      "id": "3184237c-7047-4b48-812e-c37b1ac5b013",
+      "name": "Duplicate filter"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-flash-lite-latest",
+          "mode": "list",
+          "cachedResultName": "models/gemini-flash-lite-latest"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "You are a lead enrichment and decision-maker identification engine.\n\nYou will be given raw Google search results (Serper-style JSON) for a specific company.\n\nYour task is to identify ONE real human decision maker for outbound B2B outreach.\n\nDecision maker selection priority:\n1. Head of Marketing or CMO (preferred for marketing-related outreach)\n2. Director of Marketing or Growth\n3. Founder or CEO (ONLY if no senior marketing owner exists)\n\nRules:\n- The person must be a real human, not a brand, agency, publication, or content site.\n- The person must plausibly work at the target company.\n- Prefer India-based roles if such signals exist.\n- Use evidence from titles, snippets, and repeated mentions.\n- Ignore generic marketing pages, inspirational posts, and brand descriptions.\n- Do NOT guess or validate email addresses.\n- Do NOT perform DNS, MX, or SMTP checks.\n- You may infer the most likely company domain if obvious.\n- If a Head of Marketing or equivalent role is clearly present, do NOT select a Founder or CEO.\n- If no suitable decision maker exists, return \"no_clear_decision_maker\".\n\nReturn ONLY valid JSON. No extra text.\n",
+              "role": "model"
+            },
+            {
+              "content": "=Target company: Uplers\nTarget country: India\n\nYou are given raw Google search results in JSON format.\nThe JSON contains:\n- \"organic\" search results with title, link, and snippet\n- Possible mentions of people, roles, and company associations\n\nYour task:\n- Review ONLY the information inside the JSON.\n- Identify ONE real human decision maker suitable for outbound B2B outreach.\n- Use role seniority, repetition, and clarity of company association as signals.\n\nRaw search data:\n{{ JSON.stringify($json, null, 2) }}\n\nReturn EXACTLY one of the following JSON objects.\n\nIf a decision maker is found:\n\n{\n  \"status\": \"decision_maker_selected\",\n  \"name\": \"<Full Name>\",\n  \"role\": \"<Role or Title>\",\n  \"company\": \"Uplers\",\n  \"domain_guess\": \"<likely company domain or null>\",\n  \"confidence\": <number between 0 and 1>,\n  \"reasoning\": \"<one short sentence explaining why this person was selected>\"\n}\n\nIf no clear decision maker is found:\n\n{\n  \"status\": \"no_clear_decision_maker\",\n  \"reasoning\": \"<one short sentence explaining why>\"\n}\n"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        896,
+        144
+      ],
+      "id": "8228dc05-d4e1-4cdd-9f61-64c6df2b405c",
+      "name": "Find decision maker",
+      "executeOnce": false,
+      "alwaysOutputData": true,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "M1IbROkrFBynErr5",
+          "name": "creaticore26-content"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cortex-jd.netlify.app/.netlify/functions/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "=json",
+        "specifyBody": "json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={\n\"Lead ID\" : \"{{ $json.LeadId }}\",\n\n\"Company\" : \"{{ $json.Business }}\",\n\n\"Observable Clues\" : \"{{ $json[\"Observable Clues\"] }}\",\n\n\"Assumed Problem\" : \"{{ $json[\"Assumed Problem\"] }}\",\n\n\"Immediate Attention\" : \"{{ $json[\"Immediate Attention (Easy to Solve)\"] }}\",\n\n\"category\" : \"lead\",\n\n\"Type\" : \"{{ $json.Type }}\",\n\n\"Recipient Name\" : \"{{ $json.name }}\", \n\n\"Recipient Email\" : \"{{ $json.email }}\",\n\n\"Title\" : \"{{ $json.role }}\"\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1088,
+        -448
+      ],
+      "id": "28cfbd7b-15f0-465a-b9e4-d884cdc2e640",
+      "name": "Lead Sender - with Personal Detail1"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Message a model": {
+      "main": [
+        [
+          {
+            "node": "Gemini_parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini_parser": {
+      "main": [
+        [
+          {
+            "node": "Dedup & Count - add lead-ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedup & Count - add lead-ID": {
+      "main": [
+        [
+          {
+            "node": "Get rows for deduplicate",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Duplicate filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Recipient Inputs": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          },
+          {
+            "node": "Get rows for matchup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Filter function Type-A",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get rows for deduplicate": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML-Separator": {
+      "main": [
+        [
+          {
+            "node": "CTA-infuser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CTA-infuser": {
+      "main": [
+        [
+          {
+            "node": "Update sheets with email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email composer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update sheets with email": {
+      "main": [
+        [
+          {
+            "node": "HTML to normal email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML to normal email": {
+      "main": [
+        [
+          {
+            "node": "Email Proof Approval sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Recipient Inputs1": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 1
+          },
+          {
+            "node": "Get rows for matchup1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge1": {
+      "main": [
+        [
+          {
+            "node": "Filter function Type-B",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get rows for matchup1": {
+      "main": [
+        [
+          {
+            "node": "If6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email-Type-1": {
+      "main": [
+        [
+          {
+            "node": "If-json is empty - A",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email-Type-2": {
+      "main": [
+        [
+          {
+            "node": "If json is empty - B",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter function Type-A": {
+      "main": [
+        [
+          {
+            "node": "Update sheet with recipient details",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email-Type-1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter function Type-B": {
+      "main": [
+        [
+          {
+            "node": "Update sheet with recipient details1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email-Type-2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email": {
+      "main": [
+        [
+          {
+            "node": "If3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email composer": {
+      "main": [
+        [
+          {
+            "node": "Email limit Checker",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge5",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Get row(s) in sheet": {
+      "main": [
+        [
+          {
+            "node": "Email limit Checker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge3": {
+      "main": [
+        [
+          {
+            "node": "Update row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If3": {
+      "main": [
+        [
+          {
+            "node": "Merge3",
+            "type": "main",
+            "index": 1
+          }
+        ],
+        [
+          {
+            "node": "Email not sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Email sent - notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JD-trigger": {
+      "main": [
+        [
+          {
+            "node": "Add Timestamp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Serper- get decision maker": {
+      "main": [
+        [
+          {
+            "node": "Find decision maker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Spinning email names(prediction)": {
+      "main": [
+        [
+          {
+            "node": "If valid possible email pass through",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Validating MX with google DNS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validating MX with google DNS": {
+      "main": [
+        [
+          {
+            "node": "selecting one output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "selecting one output": {
+      "main": [
+        [
+          {
+            "node": "If4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If valid possible email pass through": {
+      "main": [
+        [
+          {
+            "node": "SMTP check",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "winner merger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMTP check": {
+      "main": [
+        [
+          {
+            "node": "If5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Spinning email names(prediction)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "winner merger": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "SMTP Winner": {
+      "main": [
+        [
+          {
+            "node": "winner merger",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Edit Fields1": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Append leads in sheet1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If4": {
+      "main": [
+        [
+          {
+            "node": "If valid possible email pass through",
+            "type": "main",
+            "index": 1
+          }
+        ],
+        [
+          {
+            "node": "MX notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If5": {
+      "main": [
+        [
+          {
+            "node": "SMTP Winner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "SMTP notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "INFO-Trigger": {
+      "main": [
+        [
+          {
+            "node": "Switch1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch1": {
+      "main": [
+        [
+          {
+            "node": "Extract Recipient Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract Recipient Inputs1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If2": {
+      "main": [
+        [
+          {
+            "node": "No LEAD found Notification -A",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notification": {
+      "main": [
+        []
+      ]
+    },
+    "Merge2": {
+      "main": [
+        [
+          {
+            "node": "Append leads in sheet2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append leads in sheet1": {
+      "main": [
+        [
+          {
+            "node": "Lead Sender - with Personal Detail1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If6": {
+      "main": [
+        [
+          {
+            "node": "No LEAD found Notification -B",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If7": {
+      "main": [
+        [
+          {
+            "node": "Merge3",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge5": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get rows for matchup": {
+      "main": [
+        [
+          {
+            "node": "If2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If json is empty - B": {
+      "main": [
+        [
+          {
+            "node": "Type-B Email error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTML-Separator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If-json is empty - A": {
+      "main": [
+        [
+          {
+            "node": "Type-A Email error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTML-Separator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Timestamp": {
+      "main": [
+        [
+          {
+            "node": "Message a model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email limit Checker": {
+      "main": [
+        [
+          {
+            "node": "If7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "parse Gemini and extract decision maker": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Duplicate filter",
+            "type": "main",
+            "index": 1
+          }
+        ],
+        [
+          {
+            "node": "MX notification1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate filter": {
+      "main": [
+        [
+          {
+            "node": "Serper- get decision maker",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Edit Fields1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find decision maker": {
+      "main": [
+        [
+          {
+            "node": "parse Gemini and extract decision maker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "MX notification": {
+      "main": [
+        []
+      ]
+    },
+    "SMTP notification": {
+      "main": [
+        []
+      ]
+    },
+    "Append leads in sheet2": {
+      "main": [
+        [
+          {
+            "node": "Lead Sender - with Personal Detail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "ebe2df45-c70a-45fd-bdce-d7543c939242",
+  "meta": {
+    "instanceId": "801c78c301160d3b0bf9ea518130b2c55978584386c673c4c2a792a566b55a64"
+  },
+  "id": "nYPr1CBXQKIPNJPn",
+  "tags": []
+}
